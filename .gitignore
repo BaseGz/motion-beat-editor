@@ -1,0 +1,14 @@
+.venv/
+.cache/
+data/
+sources/
+problem.txt
+.env
+.env.*
+*.mp4
+*.mov
+*.mp3
+*.wav
+*.m4a
+__pycache__/
+*.pyc
