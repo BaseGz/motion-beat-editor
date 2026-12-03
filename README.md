@@ -1,18 +1,18 @@
-# Motion Beat Editor · 素材卡点剪辑助手
+# Motion Beat Editor · 视频事件定位与片段导出
 
 ## 项目定位
 
-Motion Beat Editor 是一个本地剪辑项目，目标是让用户把画面里的动作、游戏高光或照片切换对齐到指定的音乐拍点。各场景可以共用音乐拍点检测、时间对齐、预览和导出，画面时刻则根据素材类型选取。
+Motion Beat Editor 是一个本地视频工具。首版从固定机位的卧推录像中找到指定推举，返回原片时间码并导出前后几秒。产品路线见[实现方向报告](docs/product/视频事件定位与片段导出产品实现方向报告.md)。
 
 ## 使用场景
 
-| 场景 | 与音乐拍点对齐的画面 | 阶段 |
+| 场景 | 要查找的素材或事件 | 阶段 |
 |---|---|---|
-| 健身视频 | 从侧面或斜侧面拍摄的卧推中，定位杠铃推到最高点的时刻 | 第一版验证 |
-| 游戏录屏 | 把用户标记的进球、得分等高光画面对齐到重拍 | 后续候选 |
-| 风景照片 | 在选定的拍点切换照片，或让转场在重拍时结束 | 后续候选 |
+| 健身视频 | 找到指定次数的卧推顶点，导出前后几秒 | 第一版验证 |
+| 多段视频 | 跨文件查找已标记的动作与高光 | 后续候选 |
+| 个人照片 | 按自然语言查找原图，与视频共用搜索入口 | 后续候选 |
 
-第一版用卧推验证动作顶点和音乐拍点能否找准，并记录定位误差、漏检和手动调整次数。具体范围与实现草案见 [MVP 需求](docs/product/PRD.md)和[技术方案](docs/technical/architecture.md)。
+第一版用卧推验证动作序号、顶点偏差和截取范围。配乐对齐是已有实验。选点方式与验证边界见[技术方案](docs/technical/architecture.md)。
 
 ## 协作分工
 
@@ -32,16 +32,51 @@ Motion Beat Editor 是一个本地剪辑项目，目标是让用户把画面里�
 
 ## 当前阶段
 
-已在第二段卧推视频上验证顶点定位与配乐对齐，也比较了 `01:07` 附近的两个声音起始点。换用斜侧素材时，复测发现第一次推举漏计和卡点偏早。下一步是修正跟踪和计数，用剩余视频复测，并记录手动剪辑的耗时。细节见[验证记录](docs/research/卧推动作卡点基线.md)。
+本地网页支持导入 MP4、点选或框选目标后定位、逐帧修正、左右对照和导出。用 V01 可以比较自动候选 `8.321667` 秒与 Base 选择的 `8.888333` 秒。大模型工具调用是下一阶段。细节见[验证记录](docs/research/卧推动作卡点基线.md)。
 
-当前原型是两个命令行脚本，运行环境需要 Python、NumPy，以及能从命令行调用的 FFmpeg 和 ffprobe。素材与导出的预览放在本地 `data/` 下。
+## 本地网页怎么运行
 
-- `src/probe_bench_alignment.py` 从指定画面区域追踪杠铃，输出推举候选时间，也可按指定音乐时间导出预览。
+在项目根目录打开 PowerShell。安装 Python 3，并确保 `ffmpeg` 和 `ffprobe` 在 `PATH` 中。首次运行时，在项目下创建虚拟环境并安装依赖。
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-web.txt
+.\.venv\Scripts\python.exe -m uvicorn src.web_app:app --host 127.0.0.1 --port 8765
+```
+
+打开 [本地编辑器](http://127.0.0.1:8765)。导入 MP4 后，可以用「杠铃片 · 点选」点击盘心，或用「杠铃片 · 框选」圈住盘心附近的纹理。杆身模式需要框住完整上下活动范围。
+
+- **重选跟踪目标**：点「重新点选」或「重新框选」，在已有起点重新选目标。推举序号沿用原来的计数范围。
+- **跳切后跟踪**：跳到丢失位置，拖到目标清楚的一帧，点「从当前帧选起点」，再选择目标。推举从新起点计数，预览和导出使用原片时间。
+- **修正并导出**：用「用当前帧」或逐帧按钮调整截取中心，确认右侧预览后导出。处理文件保存在本地 `data/web_editor/`。
+
+想学习接口时，打开 [本地 API 文档](http://127.0.0.1:8765/docs)，先调用 `POST /videos`，再用它返回的 `video_id` 请求 `POST /events/query`。修改推举序号，观察响应里的候选时间和错误提示。
+
+运行当前网页和定位脚本的测试。
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p 'test_web_app.py' -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p 'test_probe_bench_alignment.py' -v
+```
+
+## 命令行验证
+
+命令行仍可单独运行，用来复查追踪和音频实验。运行环境需要 Python、NumPy、FFmpeg 和 ffprobe。
+
+- `src/probe_bench_alignment.py` 支持用 `--plate-box` 框选首帧的杠铃片，或用 `--roi` 指定整段视频里杆身的活动区域。它会输出推举候选时间，支持截取事件片段和配乐对齐两种导出方式。
 - `src/probe_audio_onsets.py` 查找选定时间附近明显的声音起始点，供试听和选择。
+
+例如在项目根目录，将 `$video` 设为本地 V03 的路径后运行：
+
+```powershell
+.\.venv\Scripts\python.exe src\probe_bench_alignment.py $video --plate-box 866 242 68 76 --rep 3 --clip-around 2 2 --output '.\data\bench_press\event-preview.mp4'
+```
+
+`--plate-box` 的四个数依次是原视频首帧中框的左边、上边、宽度和高度，换视频时按可见部位重新选择。`--clip-around 2 2` 表示在候选时刻前后各取两秒。只看截取区间时可以省略 `--output`。
 
 ## 历史调研（本地）
 
-U01–U03 的相册访谈与照片检索实验保存在本地 `docs/research/` 和 `docs/testing/retrieval_experiment.md`。它们可为后续的素材查找和筛选提供线索。卡点剪辑的需求和效果由当前的剪辑案例与测试验证。
+U01–U03 的相册访谈和照片检索实验作为历史资料在本地保存。当前卧推剪辑需求和定位效果见[视频验证记录](docs/research/卧推动作卡点基线.md)。
 
 ## 目录说明
 

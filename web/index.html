@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>视频片段定位 · Motion Beat Editor</title>
+  <link rel="stylesheet" href="/assets/editor.css">
+  <script type="module" src="/assets/editor.js"></script>
+</head>
+<body>
+  <main class="workspace">
+    <header class="masthead">
+      <div>
+        <p class="brand">Motion Beat Editor</p>
+        <h1>视频片段定位</h1>
+      </div>
+      <label class="file-button">导入 MP4
+        <input id="file" class="sr-only" type="file" accept=".mp4,video/mp4">
+      </label>
+    </header>
+
+    <section class="controls" aria-label="推举定位">
+      <div class="file-info">
+        <strong id="file-name">还没有导入视频</strong>
+        <span id="file-detail">选择一段固定机位的卧推录像。</span>
+      </div>
+      <div class="locate-controls">
+        <label>跟踪方式
+          <select id="tracking">
+            <option value="plate">杠铃片 · 点选</option>
+            <option value="plate-box">杠铃片 · 框选</option>
+            <option value="bar">杆身 · 框选</option>
+          </select>
+        </label>
+        <button id="set-box" type="button" disabled>点选盘心</button>
+        <button id="set-start" type="button" disabled>从当前帧选起点</button>
+        <label>推举次数<input id="rep" type="number" min="1" step="1" value="3"></label>
+        <button id="locate" type="button" class="accent" disabled>定位动作</button>
+      </div>
+      <details id="box-details">
+        <summary>跟踪框坐标</summary>
+        <p>点选盘心，或用小框圈住盘心附近的纹理。杆身模式需框住完整上下行程。坐标以跟踪起点所在画面的原片像素为单位。</p>
+        <div class="box-inputs">
+          <label>左边 X<input id="box-x" type="number" min="0" step="1"></label>
+          <label>上边 Y<input id="box-y" type="number" min="0" step="1"></label>
+          <label>宽 W<input id="box-w" type="number" min="1" step="1"></label>
+          <label>高 H<input id="box-h" type="number" min="1" step="1"></label>
+        </div>
+      </details>
+      <output id="tracking-start" class="status" hidden></output>
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+      <button id="jump-to-loss" type="button" hidden>跳到丢失位置</button>
+    </section>
+
+    <section aria-label="左右对照预览">
+      <div class="viewers">
+        <figure>
+          <figcaption><strong>完整原片</strong><output id="original-time" class="timecode">00:00.000</output></figcaption>
+          <div class="monitor" id="monitor">
+            <video id="original" preload="auto" playsinline aria-label="原片画面"></video>
+            <p class="placeholder" id="original-empty">导入后在这里查看原片</p>
+            <div id="box-layer" class="box-layer" aria-hidden="true">
+              <span id="box-outline" hidden></span><span id="track-point" hidden></span>
+            </div>
+          </div>
+        </figure>
+        <figure>
+          <figcaption><strong>截取预览</strong><span id="preview-status">等待选点</span></figcaption>
+          <div class="monitor">
+            <video id="preview" preload="auto" playsinline muted aria-label="按区间同步播放的截取预览" hidden></video>
+            <p class="placeholder" id="preview-empty">选定时间后在这里核对截取范围</p>
+          </div>
+        </figure>
+      </div>
+
+      <section class="timeline" aria-label="原片时间轴">
+        <div class="transport">
+          <button id="play" type="button" disabled>播放原片</button>
+          <output class="timecode" id="transport-time">00:00.000</output>
+          <output class="timecode duration" id="duration">00:00.000</output>
+        </div>
+        <div class="timeline-scale">
+          <div class="timeline-band" aria-hidden="true"><span id="clip-band" hidden></span><span id="event-mark" hidden></span></div>
+          <input id="seek" type="range" min="0" max="1" value="0" step="0.001" aria-label="拖动原片时间轴" disabled>
+        </div>
+      </section>
+    </section>
+
+    <section class="edit-row" aria-label="选点与导出">
+      <div class="detected">
+        <span>自动选点</span>
+        <output class="timecode" id="auto-time">—</output>
+        <button type="button" id="reset-anchor" disabled>恢复自动选点</button>
+      </div>
+      <div class="anchor-controls">
+        <div class="anchor-buttons">
+          <button id="previous-frame" type="button" disabled>上一帧</button>
+          <button id="use-frame" type="button" disabled>用当前帧</button>
+          <button id="next-frame" type="button" disabled>下一帧</button>
+        </div>
+        <div class="clip-fields">
+          <label>选点（秒）<input id="anchor" type="number" min="0" step="any" placeholder="未选择" disabled></label>
+          <label>向前（秒）<input id="before" type="number" min="0" step="0.1" value="2"></label>
+          <label>向后（秒）<input id="after" type="number" min="0" step="0.1" value="2"></label>
+        </div>
+      </div>
+      <div class="export-controls">
+        <span>截取区间</span>
+        <output class="timecode" id="clip-range">—</output>
+        <button id="export" type="button" class="accent" disabled>导出 MP4</button>
+        <a id="download" hidden>下载片段</a>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,210 @@
+"""Local HTTP interface for locating and exporting video events."""
+
+import json
+import subprocess
+from bisect import bisect_left
+from pathlib import Path
+from typing import Literal
+from uuid import UUID, uuid4
+
+from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+
+from .probe_bench_alignment import (
+    BarAtCropEdge, PlateTrackingLost, bar_rows, clip_bounds, export_clip, find_peaks, frame_times,
+    plate_points, smooth_rows, source_duration,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WEB = ROOT / "web"
+MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+
+
+class ClipWindow(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    video_id: UUID
+    before_seconds: float = Field(default=2, ge=0)
+    after_seconds: float = Field(default=2, ge=0)
+
+
+class EventQuery(ClipWindow):
+    rep: int = Field(ge=1)
+    tracking: Literal["plate", "bar"]
+    box: tuple[int, int, int, int]
+    start_frame: int = Field(default=0, ge=0)
+
+
+class ClipRequest(ClipWindow):
+    selected_time_seconds: float = Field(ge=0)
+
+
+def browser_copy(source, target):
+    # 统一工作视频的方向与编码，框选、定位和导出使用同一套像素坐标和时间轴。
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-nostdin", "-n", "-i", str(source),
+        "-map", "0:v:0", "-map", "0:a:0?", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,setsar=1",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-fps_mode", "passthrough", "-enc_time_base:v", "filter", "-video_track_timescale", "60000",
+        "-c:a", "aac", "-movflags", "+faststart", str(target),
+    ], check=True, capture_output=True)
+
+
+def inspect_video(path):
+    detail = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=width,height", "-of", "json", str(path),
+    ])
+    geometry = json.loads(detail)["streams"][0]
+    times = frame_times(path)
+    if len(times) < 2:
+        raise ValueError("Video must contain at least two frames")
+    return {
+        "width": geometry["width"], "height": geometry["height"],
+        "duration_seconds": source_duration(path, times), "frame_times": times.tolist(),
+    }
+
+
+def checked_range(request, event_time, info):
+    duration = info["duration_seconds"]
+    if event_time > duration:
+        raise HTTPException(422, "选点超出视频时长。")
+    start, end = clip_bounds(event_time, duration, request.before_seconds, request.after_seconds)
+    start, end = round(start, 6), round(end, 6)
+    frames = info["frame_times"]
+    nearest = bisect_left(frames, start)
+    if end <= start or nearest == len(frames) or frames[nearest] >= end:
+        raise HTTPException(422, "请选择至少包含一段画面的截取范围。")
+    return {"start_seconds": start, "end_seconds": end}
+
+
+def create_app(storage=ROOT / "data" / "web_editor"):
+    app = FastAPI(title="Motion Beat Editor")
+    app.mount("/assets", StaticFiles(directory=WEB), name="assets")
+
+    def asset(video_id):
+        # 用服务器生成的 ID 查文件，客户端无需提交本地绝对路径。
+        folder = storage / str(video_id)
+        metadata = folder / "video.json"
+        if not metadata.is_file():
+            raise HTTPException(404, "没有找到这段视频。")
+        return folder, json.loads(metadata.read_text(encoding="utf-8"))
+
+    @app.get("/", include_in_schema=False)
+    def home():
+        return FileResponse(WEB / "index.html")
+
+    @app.post("/videos", status_code=201)
+    def upload_video(file: UploadFile):
+        name = Path(file.filename or "").name
+        if Path(name).suffix.lower() != ".mp4":
+            raise HTTPException(422, "请选择一个 MP4 视频。")
+
+        video_id = uuid4()
+        folder = storage / str(video_id)
+        folder.mkdir(parents=True)
+        source, preview, metadata = (folder / name for name in ("source.mp4", "preview.mp4", "video.json"))
+        try:
+            size = 0
+            with source.open("wb") as destination:
+                for chunk in iter(lambda: file.file.read(1024 * 1024), b""):
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise HTTPException(413, "这个视频超过 512 MB，请先选一段较短的素材。")
+                    destination.write(chunk)
+            browser_copy(source, preview)
+            info = inspect_video(preview)
+            info.update(video_id=str(video_id), name=name, preview_url=f"/videos/{video_id}/preview")
+            metadata.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+        except (subprocess.CalledProcessError, ValueError, IndexError) as error:
+            raise HTTPException(422, "无法读取这段视频或生成预览。") from error
+        finally:
+            if not metadata.is_file():
+                source.unlink(missing_ok=True)
+                preview.unlink(missing_ok=True)
+                folder.rmdir()
+        return info
+
+    @app.get("/videos/{video_id}/preview", include_in_schema=False)
+    def preview_video(video_id: UUID):
+        folder, _ = asset(video_id)
+        return FileResponse(folder / "preview.mp4", media_type="video/mp4")
+
+    @app.post("/events/query")
+    def locate_event(request: EventQuery):
+        folder, info = asset(request.video_id)
+        left, top, width, height = request.box
+        min_width, min_height = (10, 10) if request.tracking == "plate" else (2, 9)
+        if (left < 0 or top < 0 or width < min_width or height < min_height
+                or left + width > info["width"] or top + height > info["height"]):
+            raise HTTPException(422, "请在画面内点选盘心或框选有效区域。")
+        times = info["frame_times"]
+        start_frame = request.start_frame
+        if start_frame >= len(times) - 1:
+            raise HTTPException(422, "请往前选一帧，给跟踪留出后续画面。")
+        path = None
+        loss_detail = None
+        try:
+            if request.tracking == "plate":
+                try:
+                    path = plate_points(folder / "preview.mp4", request.box, len(times), start_frame=start_frame)
+                except PlateTrackingLost as error:
+                    path = error.points
+                    seconds = times[error.frame_number - 1]
+                    loss_detail = {
+                        "message": f"约 {seconds:.2f} 秒跟丢了杠铃片。可以跳到丢失位置，在清楚的画面选新起点。",
+                        "failure_time_seconds": seconds,
+                    }
+                rows = smooth_rows(path[:, 1])
+            else:
+                rows = bar_rows(folder / "preview.mp4", request.box, len(times), start_frame=start_frame)
+            # 只分析有效跟踪段，再把找到的帧编号映射回原片时间轴。
+            peaks = find_peaks(times[start_frame:start_frame + len(rows)], rows)
+        except BarAtCropEdge as error:
+            raise HTTPException(422, "杆身轨迹贴到跟踪框边缘。请重新框选并覆盖完整上下行程，或切换到杠铃片模式。") from error
+        except (ValueError, subprocess.CalledProcessError) as error:
+            if loss_detail is not None:
+                raise HTTPException(422, loss_detail) from error
+            raise HTTPException(422, "无法提取稳定的上下轨迹。请重选跟踪位置，或手动选帧。") from error
+        if request.rep > len(peaks):
+            if loss_detail is not None:
+                raise HTTPException(422, loss_detail)
+            raise HTTPException(404, f"只找到 {len(peaks)} 次推举：请改选次数或手动选帧。")
+        frame = start_frame + peaks[request.rep - 1]
+        return {
+            "rep": request.rep, "available_repetitions": len(peaks),
+            "frame_index": frame, "auto_time_seconds": round(times[frame], 6),
+            "track_points": path.tolist() if path is not None else None,
+            "track_start_frame": start_frame,
+            "interrupted_at_seconds": loss_detail["failure_time_seconds"] if loss_detail else None,
+            **checked_range(request, times[frame], info),
+        }
+
+    @app.post("/clips", status_code=201)
+    def create_clip(request: ClipRequest):
+        folder, info = asset(request.video_id)
+        bounds = checked_range(request, request.selected_time_seconds, info)
+        clip_id = uuid4()
+        output = folder / f"clip-{clip_id}.mp4"
+        try:
+            export_clip(folder / "preview.mp4", output, bounds["start_seconds"], bounds["end_seconds"])
+        except subprocess.CalledProcessError as error:
+            output.unlink(missing_ok=True)
+            raise HTTPException(422, "导出失败。请检查区间或换一段素材。") from error
+        return {**bounds, "download_url": f"/videos/{request.video_id}/clips/{clip_id}"}
+
+    @app.get("/videos/{video_id}/clips/{clip_id}", include_in_schema=False)
+    def download_clip(video_id: UUID, clip_id: UUID):
+        folder, _ = asset(video_id)
+        output = folder / f"clip-{clip_id}.mp4"
+        if not output.is_file():
+            raise HTTPException(404, "找不到导出的片段。")
+        return FileResponse(output, media_type="video/mp4", filename="event-clip.mp4")
+
+    return app
+
+
+app = create_app()
