@@ -16,6 +16,9 @@ let trackPoints = null;
 let trackStartFrame = 0;
 let pickingStartFrame = 0;
 let failureTime = null;
+let recoveryHintTime = null;
+let autoOrderUncertain = false;
+let selectedOrderUncertain = false;
 let selectedTime = null;
 let selectedRange = null;
 let busy = false;
@@ -78,13 +81,17 @@ function updateControls() {
   element("tracking").disabled = busy;
   element("rep").disabled = busy;
   boxInputs.forEach((field) => { field.disabled = busy; });
-  element("export").disabled = !selectedRange || busy;
+  const exportButton = element("export");
+  exportButton.disabled = !selectedRange || busy;
+  exportButton.textContent = selectedRange && selectedOrderUncertain ? "导出候选 MP4" : "导出 MP4";
   for (const id of ["anchor", "use-frame", "previous-frame", "next-frame", "before", "after"]) {
     element(id).disabled = !asset || busy;
   }
   element("reset-anchor").disabled = autoTime === null || busy;
   element("jump-to-loss").disabled = busy;
   element("jump-to-loss").hidden = failureTime === null;
+  element("review-recovery").disabled = busy || pickingBox;
+  element("review-recovery").hidden = recoveryHintTime === null;
   const start = element("tracking-start");
   start.hidden = !boxValues();
   if (!start.hidden) start.textContent = `跟踪起点 ${timecode(asset.frame_times[trackStartFrame])}，推举从这里计数。`;
@@ -107,6 +114,7 @@ async function post(path, body) {
     const detail = data?.detail;
     const error = new Error(typeof detail === "string" ? detail : detail?.message ?? fallback);
     error.failureTime = detail?.failure_time_seconds ?? null;
+    error.recoveryHintTime = detail?.recovery_hint_seconds ?? null;
     throw error;
   }
   return data;
@@ -132,9 +140,10 @@ function seekOriginal(seconds) {
   syncPlayback(true);
 }
 
-function chooseFrame(index) {
+function chooseFrame(index, orderUncertain = false) {
   const frames = asset.frame_times;
   selectedTime = frames[Math.max(0, Math.min(frames.length - 1, index))];
+  selectedOrderUncertain = orderUncertain;
   anchorInput.value = selectedTime.toFixed(6);
   refreshRange();
   seekOriginal(selectedTime);
@@ -171,7 +180,8 @@ function refreshRange() {
 function clearEventSelection() {
   autoTime = selectedTime = null;
   trackPoints = null;
-  failureTime = null;
+  failureTime = recoveryHintTime = null;
+  autoOrderUncertain = selectedOrderUncertain = false;
   element("auto-time").textContent = "—";
   anchorInput.value = "";
   refreshRange();
@@ -322,6 +332,8 @@ function selectionHint() {
   return "在左侧当前画面框住杆身的完整上下活动范围。";
 }
 
+const occlusionNotice = "遮挡使原片序号未核实。可直接导出当前候选。";
+
 element("set-box").addEventListener("click", () => {
   if (pickingBox) setPicking(false);
   else beginTargetSelection();
@@ -348,14 +360,14 @@ boxLayer.addEventListener("pointerdown", (event) => {
 boxLayer.addEventListener("pointermove", (event) => {
   if (dragStart) drawBox(dragBox(sourcePoint(event)));
 });
-function applyTrackingBox(box) {
+function applyTrackingBox(box, startFrame = pickingStartFrame) {
   if (!boxValues(box)) {
     setPicking(false);
     notice("跟踪框太小，之前的选择已保留。可以点击框选按钮重试。", true);
     return;
   }
   boxInputs.forEach((field, index) => { field.value = box[index]; });
-  trackStartFrame = pickingStartFrame;
+  trackStartFrame = startFrame;
   setPicking(false);
   clearEventSelection();
   notice(pickingPoint() ? "盘心已选好，可以定位动作。" : "跟踪框已选好，可以定位动作。");
@@ -383,6 +395,10 @@ element("jump-to-loss").addEventListener("click", () => {
   notice("拖到一帧能看清杠铃片的画面，再点「从当前帧选起点」。");
 });
 
+element("review-recovery").addEventListener("click", () => {
+  beginTargetSelection(closestFrame(recoveryHintTime));
+});
+
 element("file").addEventListener("change", async ({ target }) => {
   const file = target.files[0];
   if (!file) return;
@@ -397,7 +413,8 @@ element("file").addEventListener("change", async ({ target }) => {
     selectedTime = autoTime = null;
     trackPoints = null;
     trackStartFrame = pickingStartFrame = 0;
-    failureTime = null;
+    failureTime = recoveryHintTime = null;
+    autoOrderUncertain = selectedOrderUncertain = false;
     sourceWaiting = false;
     boxInputs.forEach((field) => { field.value = ""; });
     setPicking(false);
@@ -411,7 +428,7 @@ element("file").addEventListener("change", async ({ target }) => {
     seek.max = asset.duration_seconds;
     original.src = preview.src = asset.preview_url;
     refreshRange();
-    notice("选好跟踪位置后定位，或拖动原片时间轴，再点「用当前帧」。");
+    notice(usingPlate() ? "点「定位动作」自动选择初始盘心，也可以手动选择。" : "选好杆身活动区域后，点「定位动作」。");
   } catch (error) {
     notice(error.message, true);
   } finally {
@@ -422,7 +439,7 @@ element("file").addEventListener("change", async ({ target }) => {
 });
 
 element("locate").addEventListener("click", async () => {
-  // 把缺少的操作直接提示出来，导入后可以从定位按钮进入框选。
+  // 杠铃片初始位置可由本地程序选择，用户已有的选点和新起点直接沿用。
   if (!asset) {
     notice("请先点「导入 MP4」选择视频。", true);
     element("file").focus();
@@ -432,8 +449,9 @@ element("locate").addEventListener("click", async () => {
     notice(selectionHint(), true);
     return;
   }
-  const box = boxValues();
-  if (!box) {
+  let box = boxValues();
+  const autoPick = !box && usingPlate() && trackStartFrame === 0;
+  if (!box && !autoPick) {
     beginTargetSelection();
     return;
   }
@@ -453,21 +471,41 @@ element("locate").addEventListener("click", async () => {
   setPicking(false);
   busy = true;
   updateControls();
-  notice("正在逐帧定位推举…");
   try {
+    if (autoPick) {
+      notice("正在从原片开头自动选择盘心…");
+      try {
+        const seed = await post("/tracking/auto-seed", { video_id: asset.video_id });
+        box = seed.box;
+        applyTrackingBox(box, seed.start_frame);
+      } catch (error) {
+        beginTargetSelection();
+        notice(`${error.message} 如果开头看不清，请拖到清楚的画面，再点「从当前帧选起点」。`);
+        return;
+      }
+    }
+    notice("正在逐帧定位推举…");
     const result = await post("/events/query", {
       video_id: asset.video_id, rep, tracking: usingPlate() ? "plate" : "bar",
       box, start_frame: trackStartFrame, ...margins,
     });
     trackPoints = result.track_points ?? null;
-    failureTime = result.interrupted_at_seconds;
+    failureTime = result.interrupted_at_seconds ?? null;
+    recoveryHintTime = result.recovery_hint_seconds ?? null;
+    // 接口用这个字段标记遮挡后的序号不确定，当前预览区间仍可直接导出。
+    autoOrderUncertain = Boolean(result.requires_confirmation);
     autoTime = asset.frame_times[result.frame_index];
     element("auto-time").textContent = timecode(autoTime);
-    chooseFrame(result.frame_index);
+    chooseFrame(result.frame_index, autoOrderUncertain);
+    const recovery = result.occlusions?.length ? `已找回杠铃片，确认了 ${result.available_repetitions} 次可见推举。` : "";
     const interruption = failureTime === null ? "" : ` ${timecode(failureTime)} 处跟丢，可以重新选择。`;
-    notice(`找到 ${result.available_repetitions} 次候选。已跳到第 ${result.rep} 次，自动选点 ${timecode(autoTime)}。${interruption}`);
+    const selection = autoOrderUncertain
+      ? `已预览第 ${result.rep} 个可见候选 ${timecode(autoTime)}。${occlusionNotice}`
+      : `找到 ${result.available_repetitions} 次候选。已跳到第 ${result.rep} 次，自动选点 ${timecode(autoTime)}。`;
+    notice(`${autoPick ? "已自动选盘心。" : ""}${recovery}${selection}${interruption}`);
   } catch (error) {
     failureTime = error.failureTime ?? null;
+    recoveryHintTime = error.recoveryHintTime ?? null;
     notice(error.message, true);
   } finally {
     busy = false;
@@ -477,18 +515,26 @@ element("locate").addEventListener("click", async () => {
 
 updateControls();
 
-element("use-frame").addEventListener("click", () => chooseFrame(closestFrame(original.currentTime)));
-element("reset-anchor").addEventListener("click", () => chooseFrame(closestFrame(autoTime)));
-element("previous-frame").addEventListener("click", () => chooseFrame(closestFrame(selectedTime ?? original.currentTime) - 1));
-element("next-frame").addEventListener("click", () => chooseFrame(closestFrame(selectedTime ?? original.currentTime) + 1));
+element("use-frame").addEventListener("click", () => {
+  const wasCandidate = selectedOrderUncertain;
+  chooseFrame(closestFrame(original.currentTime));
+  if (wasCandidate) notice(`已手动选定 ${timecode(selectedTime)}，可以导出。`);
+});
+element("reset-anchor").addEventListener("click", () => {
+  chooseFrame(closestFrame(autoTime), autoOrderUncertain);
+  if (autoOrderUncertain) notice(`已恢复遮挡后的候选。${occlusionNotice}`);
+  else notice(`已恢复自动选点 ${timecode(autoTime)}。`);
+});
+element("previous-frame").addEventListener("click", () => chooseFrame(closestFrame(selectedTime ?? original.currentTime) - 1, selectedOrderUncertain));
+element("next-frame").addEventListener("click", () => chooseFrame(closestFrame(selectedTime ?? original.currentTime) + 1, selectedOrderUncertain));
 anchorInput.addEventListener("change", () => {
-  if (Number.isFinite(anchorInput.valueAsNumber)) chooseFrame(closestFrame(anchorInput.valueAsNumber));
+  if (Number.isFinite(anchorInput.valueAsNumber)) chooseFrame(closestFrame(anchorInput.valueAsNumber), selectedOrderUncertain);
   else { selectedTime = null; refreshRange(); }
 });
 for (const id of ["before", "after"]) element(id).addEventListener("input", refreshRange);
 
 element("export").addEventListener("click", async () => {
-  if (!selectedRange) return;
+  if (!selectedRange || busy) return;
   const request = { video_id: asset.video_id, selected_time_seconds: selectedTime, ...windowsAround() };
   download.hidden = true;
   busy = true;

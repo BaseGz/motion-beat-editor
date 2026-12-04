@@ -4,6 +4,7 @@ import argparse
 import json
 import subprocess
 from bisect import bisect_left
+from itertools import chain
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,13 @@ import numpy as np
 PROBE_WIDTH = 56
 PLATE_SEARCH_RADIUS = 9
 PLATE_MATCH_THRESHOLD = 0.65
+PLATE_RECOVERY_THRESHOLD = 0.78
+PLATE_RECOVERY_MARGIN = 0.06
+PLATE_RECOVERY_FRAMES = 3
+PLATE_LONG_RECOVERY_FRAMES = 5
+PLATE_SHORT_RECOVERY_SECONDS = 1.25
+PLATE_AUTO_RECOVERY_SECONDS = 3.5
+PLATE_REVIEW_SEARCH_SECONDS = 5.0
 
 
 class BarAtCropEdge(ValueError):
@@ -19,9 +27,10 @@ class BarAtCropEdge(ValueError):
 
 
 class PlateTrackingLost(ValueError):
-    def __init__(self, frame_number, points):
+    def __init__(self, frame_number, points, *, hint_frame_number=None):
         self.frame_number = frame_number
         self.points = points
+        self.hint_frame_number = hint_frame_number
         super().__init__(f"Tracking lost at frame {frame_number}. Select a clearer plate box.")
 
 
@@ -66,7 +75,68 @@ def smooth_rows(rows):
     return np.median(windows, axis=1)
 
 
-def track_plate(frames, box, *, return_points=False):
+def match_plate(frame, template, template_energy, left, top, radius, *, check_distinct=False):
+    height, width = template.shape
+    frame_height, frame_width = frame.shape
+    radius_x, radius_y = radius
+    x0, x1 = max(0, left - radius_x), min(frame_width - width, left + radius_x)
+    y0, y1 = max(0, top - radius_y), min(frame_height - height, top + radius_y)
+    nearby = frame[y0:y1 + height, x0:x1 + width].astype(np.float32)
+    if check_distinct and nearby.min() == nearby.max():
+        return left, top, 0.0, False
+    windows = np.lib.stride_tricks.sliding_window_view(nearby, template.shape)
+
+    # 归一化匹配把亮度与对比度变化的影响减小，保留模板中的纹理关系。
+    correlation = np.einsum("ijab,ab->ij", windows, template)
+    window_energy = np.einsum("ijab,ijab->ij", windows, windows)
+    window_energy -= windows.sum(axis=(-2, -1)) ** 2 / template.size
+    scores = correlation / np.sqrt(np.maximum(window_energy * template_energy, 1.0))
+    dy, dx = map(int, np.unravel_index(scores.argmax(), scores.shape))
+    score = float(scores[dy, dx])
+    distinct = False
+    if check_distinct and score >= PLATE_RECOVERY_THRESHOLD:
+        # 同一个盘心附近的高分像素属于同一候选。只比较离它更远的其他候选。
+        separation = max(4, min(width, height) // 3)
+        scores[max(0, dy - separation):dy + separation + 1, max(0, dx - separation):dx + separation + 1] = -1
+        distinct = score - float(scores.max()) >= PLATE_RECOVERY_MARGIN
+    return x0 + dx, y0 + dy, score, distinct
+
+
+def recover_plate(frames, template, template_energy, left, top, times, missing_index):
+    height, width = template.shape
+    radius = (max(PLATE_SEARCH_RADIUS, width), max(PLATE_SEARCH_RADIUS, 2 * height))
+    candidates = []
+    hint_frame = None
+    for index, frame in frames:
+        if index >= len(times):
+            raise ValueError("Decoded frames do not match the timestamp count")
+        elapsed = times[index] - times[missing_index]
+        if elapsed > PLATE_REVIEW_SEARCH_SECONDS or (elapsed > PLATE_AUTO_RECOVERY_SECONDS and hint_frame is not None):
+            break
+        x, y, score, distinct = match_plate(frame, template, template_energy, left, top, radius, check_distinct=True)
+        if score < PLATE_MATCH_THRESHOLD:
+            candidates = []
+            continue
+        if candidates:
+            _, previous_x, previous_y, _ = candidates[-1]
+            if max(abs(x - previous_x), abs(y - previous_y)) > PLATE_SEARCH_RADIUS:
+                candidates = []
+        candidates = (candidates + [(index, x, y, distinct)])[-PLATE_LONG_RECOVERY_FRAMES:]
+        if len(candidates) < PLATE_RECOVERY_FRAMES:
+            continue
+        if hint_frame is None:
+            hint_frame = candidates[-PLATE_RECOVERY_FRAMES][0] + 1
+
+        # 长时间看不到盘心后，多确认几帧，再把候选接回原有跟踪。
+        required_frames = PLATE_RECOVERY_FRAMES if elapsed <= PLATE_SHORT_RECOVERY_SECONDS else PLATE_LONG_RECOVERY_FRAMES
+        confirmed = candidates[-required_frames:]
+        if (elapsed <= PLATE_AUTO_RECOVERY_SECONDS and len(confirmed) == required_frames
+                and all(candidate[3] for candidate in confirmed)):
+            return confirmed, None
+    return [], hint_frame
+
+
+def track_plate(frames, box, *, return_points=False, times=None):
     left, top, width, height = box
     first = next(frames, None)
     if first is None:
@@ -85,27 +155,30 @@ def track_plate(frames, box, *, return_points=False):
 
     center_x, center_y = (width - 1) // 2, (height - 1) // 2
     points = [(left + center_x, top + center_y)]
-    for frame_number, frame in enumerate(frames, start=2):
-        x0, x1 = max(0, left - PLATE_SEARCH_RADIUS), min(frame_width - width, left + PLATE_SEARCH_RADIUS)
-        y0, y1 = max(0, top - PLATE_SEARCH_RADIUS), min(frame_height - height, top + PLATE_SEARCH_RADIUS)
-        nearby = frame[y0:y1 + height, x0:x1 + width].astype(np.float32)
-        windows = np.lib.stride_tricks.sliding_window_view(nearby, template.shape)
-
-        # 在上一帧位置附近匹配，减去亮度均值后比较图案，降低光线变化的影响。
-        correlation = np.einsum("ijab,ab->ij", windows, template)
-        window_energy = np.einsum("ijab,ijab->ij", windows, windows)
-        window_energy -= windows.sum(axis=(-2, -1)) ** 2 / template.size
-        scores = correlation / np.sqrt(np.maximum(window_energy * template_energy, 1.0))
-        dy, dx = np.unravel_index(scores.argmax(), scores.shape)
-        if scores[dy, dx] < PLATE_MATCH_THRESHOLD:
-            raise PlateTrackingLost(frame_number, np.array(points))
-        left, top = x0 + int(dx), y0 + int(dy)
-        points.append((left + center_x, top + center_y))
+    small_radius = (PLATE_SEARCH_RADIUS, PLATE_SEARCH_RADIUS)
+    following = enumerate(frames, start=1)
+    for index, frame in following:
+        x, y, score, _ = match_plate(frame, template, template_energy, left, top, small_radius)
+        if score >= PLATE_MATCH_THRESHOLD:
+            left, top = x, y
+            points.append((left + center_x, top + center_y))
+            continue
+        if times is None:
+            raise PlateTrackingLost(index + 1, np.array(points))
+        recovered, hint = recover_plate(
+            chain(((index, frame),), following), template, template_energy, left, top, times, index,
+        )
+        if not recovered:
+            raise PlateTrackingLost(index + 1, np.array(points), hint_frame_number=hint)
+        # 遮挡帧没有可观测的位置，保留空缺供后续分段计数和预览。
+        points.extend([(-1, -1)] * (recovered[0][0] - index))
+        points.extend((x + center_x, y + center_y) for _, x, y, _ in recovered)
+        _, left, top, _ = recovered[-1]
     path = np.array(points)
     return path if return_points else path[:, 1]
 
 
-def plate_points(video, box, frame_count, *, start_frame=0):
+def plate_points(video, box, frame_count, *, start_frame=0, recovery_times=None):
     geometry = subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
         "-of", "csv=p=0:s=x", str(video),
@@ -129,13 +202,17 @@ def plate_points(video, box, frame_count, *, start_frame=0):
         blocks = iter(lambda: decoder.stdout.read(scaled_width * scaled_height), b"")
         frames = (np.frombuffer(block, dtype=np.uint8).reshape(scaled_height, scaled_width) for block in blocks)
         try:
-            tracked_points = track_plate(frames, scaled_box, return_points=True)
+            tracked_points = track_plate(frames, scaled_box, return_points=True, times=recovery_times)
         except BaseException as error:
             if decoder.poll() is None:
                 decoder.kill()
             if isinstance(error, PlateTrackingLost):
                 # 跟丢位置和已跟踪坐标都换回原片坐标系，供预览和重新选点使用。
-                raise PlateTrackingLost(start_frame + error.frame_number, error.points * 2) from error
+                hint = error.hint_frame_number
+                raise PlateTrackingLost(
+                    start_frame + error.frame_number, error.points * 2,
+                    hint_frame_number=start_frame + hint if hint is not None else None,
+                ) from error
             raise
         if decoder.wait() != 0:
             raise subprocess.CalledProcessError(decoder.returncode, command)
@@ -176,6 +253,22 @@ def find_peaks(times, positions):
         peaks.append(int(start + near_peak[0]))
         last_top_end = stop
     return peaks
+
+
+def find_visible_peaks(times, path):
+    rows = path[:, 1]
+    segments = sustained_intervals(times, rows >= 0, 0)
+    if segments == [(0, len(rows))]:
+        return find_peaks(times, smooth_rows(rows)), []
+    gaps = [(end, next_start) for (_, end), (next_start, _) in zip(segments, segments[1:])]
+    peaks = []
+    # 逐段确认低位到高位，避免用遮挡前的低位和遮挡后的高位拼成一次动作。
+    for start, end in segments:
+        try:
+            peaks.extend(start + peak for peak in find_peaks(times[start:end], smooth_rows(rows[start:end])))
+        except ValueError:
+            continue
+    return peaks, gaps
 
 
 def render(video, music, output, audio_start):

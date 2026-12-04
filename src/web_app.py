@@ -12,9 +12,10 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+from .auto_plate_seed import find_initial_plate
 from .probe_bench_alignment import (
-    BarAtCropEdge, PlateTrackingLost, bar_rows, clip_bounds, export_clip, find_peaks, frame_times,
-    plate_points, smooth_rows, source_duration,
+    BarAtCropEdge, PlateTrackingLost, bar_rows, clip_bounds, export_clip, find_peaks, find_visible_peaks,
+    frame_times, plate_points, source_duration,
 )
 
 
@@ -36,6 +37,10 @@ class EventQuery(ClipWindow):
     tracking: Literal["plate", "bar"]
     box: tuple[int, int, int, int]
     start_frame: int = Field(default=0, ge=0)
+
+
+class AutoSeedRequest(BaseModel):
+    video_id: UUID
 
 
 class ClipRequest(ClipWindow):
@@ -133,6 +138,17 @@ def create_app(storage=ROOT / "data" / "web_editor"):
         folder, _ = asset(video_id)
         return FileResponse(folder / "preview.mp4", media_type="video/mp4")
 
+    @app.post("/tracking/auto-seed")
+    def auto_seed(request: AutoSeedRequest):
+        folder, info = asset(request.video_id)
+        try:
+            box = find_initial_plate(folder / "preview.mp4", info["width"], info["height"], info["frame_times"])
+        except (ValueError, subprocess.CalledProcessError) as error:
+            raise HTTPException(422, "无法分析初始画面，请手动选择盘心。") from error
+        if box is None:
+            raise HTTPException(422, "未找到可稳定跟踪的盘心，请手动选择。")
+        return {"box": box, "start_frame": 0}
+
     @app.post("/events/query")
     def locate_event(request: EventQuery):
         folder, info = asset(request.video_id)
@@ -147,22 +163,33 @@ def create_app(storage=ROOT / "data" / "web_editor"):
             raise HTTPException(422, "请往前选一帧，给跟踪留出后续画面。")
         path = None
         loss_detail = None
+        occlusions = []
         try:
             if request.tracking == "plate":
                 try:
-                    path = plate_points(folder / "preview.mp4", request.box, len(times), start_frame=start_frame)
+                    path = plate_points(
+                        folder / "preview.mp4", request.box, len(times),
+                        start_frame=start_frame, recovery_times=times[start_frame:],
+                    )
                 except PlateTrackingLost as error:
                     path = error.points
                     seconds = times[error.frame_number - 1]
+                    hint = error.hint_frame_number
+                    message = f"约 {seconds:.2f} 秒跟丢了杠铃片，未能自动恢复。"
+                    message += "可查看候选画面并重选盘心。" if hint else "请沿时间轴寻找清楚的盘心，或手动选择截取帧。"
                     loss_detail = {
-                        "message": f"约 {seconds:.2f} 秒跟丢了杠铃片。可以跳到丢失位置，在清楚的画面选新起点。",
+                        "message": message,
                         "failure_time_seconds": seconds,
+                        "recovery_hint_seconds": times[hint - 1] if hint else None,
                     }
-                rows = smooth_rows(path[:, 1])
+                peaks, gaps = find_visible_peaks(times[start_frame:start_frame + len(path)], path)
+                occlusions = [
+                    {"start_seconds": times[start_frame + start], "end_seconds": times[start_frame + end]}
+                    for start, end in gaps
+                ]
             else:
                 rows = bar_rows(folder / "preview.mp4", request.box, len(times), start_frame=start_frame)
-            # 只分析有效跟踪段，再把找到的帧编号映射回原片时间轴。
-            peaks = find_peaks(times[start_frame:start_frame + len(rows)], rows)
+                peaks = find_peaks(times[start_frame:start_frame + len(rows)], rows)
         except BarAtCropEdge as error:
             raise HTTPException(422, "杆身轨迹贴到跟踪框边缘。请重新框选并覆盖完整上下行程，或切换到杠铃片模式。") from error
         except (ValueError, subprocess.CalledProcessError) as error:
@@ -172,14 +199,23 @@ def create_app(storage=ROOT / "data" / "web_editor"):
         if request.rep > len(peaks):
             if loss_detail is not None:
                 raise HTTPException(422, loss_detail)
+            if occlusions:
+                raise HTTPException(422, {
+                    "message": f"已找回杠铃片，但只确认了 {len(peaks)} 次可见推举。可查看恢复画面或手动选择截取帧。",
+                    "failure_time_seconds": occlusions[0]["start_seconds"],
+                    "recovery_hint_seconds": occlusions[0]["end_seconds"],
+                })
             raise HTTPException(404, f"只找到 {len(peaks)} 次推举：请改选次数或手动选帧。")
         frame = start_frame + peaks[request.rep - 1]
         return {
             "rep": request.rep, "available_repetitions": len(peaks),
             "frame_index": frame, "auto_time_seconds": round(times[frame], 6),
-            "track_points": path.tolist() if path is not None else None,
+            "track_points": [point if point[1] >= 0 else None for point in path.tolist()] if path is not None else None,
             "track_start_frame": start_frame,
             "interrupted_at_seconds": loss_detail["failure_time_seconds"] if loss_detail else None,
+            "recovery_hint_seconds": loss_detail["recovery_hint_seconds"] if loss_detail else None,
+            "occlusions": occlusions,
+            "requires_confirmation": any(gap["start_seconds"] <= times[frame] for gap in occlusions),
             **checked_range(request, times[frame], info),
         }
 
@@ -198,7 +234,7 @@ def create_app(storage=ROOT / "data" / "web_editor"):
 
     @app.get("/videos/{video_id}/clips/{clip_id}", include_in_schema=False)
     def download_clip(video_id: UUID, clip_id: UUID):
-        folder, _ = asset(video_id)
+        folder, _ = asset(video_id)# 找到原视频对应目录
         output = folder / f"clip-{clip_id}.mp4"
         if not output.is_file():
             raise HTTPException(404, "找不到导出的片段。")

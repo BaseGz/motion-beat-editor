@@ -36,6 +36,19 @@ class WebEditorTest(unittest.TestCase):
         self.assertEqual(reply.status_code, 206)
         self.assertEqual(len(reply.content), 32)
 
+    def test_auto_seed_returns_first_frame_box_without_manual_coordinates(self):
+        with patch("src.web_app.find_initial_plate", return_value=(70, 90, 20, 20)) as detect:
+            reply = self.client.post("/tracking/auto-seed", json={"video_id": self.info["video_id"]})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json(), {"box": [70, 90, 20, 20], "start_frame": 0})
+        self.assertEqual(detect.call_args.args[0].name, "preview.mp4")
+
+    def test_auto_seed_reports_when_no_candidate_is_reliable(self):
+        with patch("src.web_app.find_initial_plate", return_value=None):
+            reply = self.client.post("/tracking/auto-seed", json={"video_id": self.info["video_id"]})
+        self.assertEqual(reply.status_code, 422, reply.text)
+        self.assertIn("手动", reply.json()["detail"])
+
     def test_export_respects_a_manually_selected_time_and_clamps_the_end(self):
         reply = self.client.post("/clips", json={
             "video_id": self.info["video_id"], "selected_time_seconds": 1.8,
@@ -88,3 +101,17 @@ class WebEditorTest(unittest.TestCase):
                     self.assertAlmostEqual(reply.json()["interrupted_at_seconds"], 1.45)
                 else:
                     self.assertAlmostEqual(reply.json()["detail"]["failure_time_seconds"], 1.45)
+
+    def test_recovered_path_keeps_occlusion_uncertain_and_maps_visible_reps(self):
+        rows = np.array([100] * 4 + [52] * 10 + [100] * 4 + [-1] * 4 + [100] * 4 + [52] * 10 + [100] * 4)
+        path = np.column_stack((np.where(rows >= 0, 80, -1), rows))
+        with patch("src.web_app.plate_points", return_value=path):
+            reply = self.client.post("/events/query", json={
+                "video_id": self.info["video_id"], "rep": 2, "tracking": "plate", "box": [70, 90, 20, 20],
+            })
+        self.assertEqual(reply.status_code, 200, reply.text)
+        result = reply.json()
+        self.assertEqual(result["frame_index"], 26)
+        self.assertEqual(result["track_points"][18:22], [None] * 4)
+        self.assertEqual(result["occlusions"], [{"start_seconds": 0.9, "end_seconds": 1.1}])
+        self.assertTrue(result["requires_confirmation"])

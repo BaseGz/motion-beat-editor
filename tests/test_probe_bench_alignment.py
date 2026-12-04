@@ -57,6 +57,48 @@ class BenchProbeTest(unittest.TestCase):
             probe_bench_alignment.track_plate(iter([frame, np.zeros_like(frame)]), (15, 15, 7, 7))
         self.assertEqual(raised.exception.frame_number, 2)
 
+    def test_short_occlusion_recovers_same_plate_without_inventing_points(self):
+        texture = np.random.default_rng(11).integers(30, 220, (17, 17), dtype=np.uint8)
+        frames = np.zeros((11, 86, 78), dtype=np.uint8)
+        frames[:2, 20:37, 24:41] = texture
+        frames[5:, 38:55, 25:42] = texture
+        points = probe_bench_alignment.track_plate(
+            iter(frames), (24, 20, 17, 17), return_points=True, times=np.arange(len(frames)) / 10,
+        )
+        np.testing.assert_array_equal(points[:2], [[32, 28]] * 2)
+        np.testing.assert_array_equal(points[2:5], [[-1, -1]] * 3)
+        np.testing.assert_array_equal(points[5:], [[33, 46]] * 6)
+
+    def test_late_reappearance_is_offered_for_manual_confirmation(self):
+        texture = np.random.default_rng(12).integers(30, 220, (17, 17), dtype=np.uint8)
+        frames = np.zeros((48, 86, 78), dtype=np.uint8)
+        frames[:2, 20:37, 24:41] = texture
+        frames[40:, 38:55, 25:42] = texture
+        with self.assertRaises(probe_bench_alignment.PlateTrackingLost) as raised:
+            probe_bench_alignment.track_plate(
+                iter(frames), (24, 20, 17, 17), return_points=True, times=np.arange(len(frames)) / 10,
+            )
+        self.assertEqual(raised.exception.frame_number, 3)
+        self.assertEqual(raised.exception.hint_frame_number, 41)
+
+    def test_three_second_occlusion_recovers_and_skips_hidden_frames(self):
+        texture = np.random.default_rng(13).integers(30, 220, (17, 17), dtype=np.uint8)
+        frames = np.zeros((40, 86, 78), dtype=np.uint8)
+        frames[:2, 20:37, 24:41] = texture
+        frames[32:, 38:55, 25:42] = texture
+        points = probe_bench_alignment.track_plate(
+            iter(frames), (24, 20, 17, 17), return_points=True, times=np.arange(len(frames)) / 10,
+        )
+        np.testing.assert_array_equal(points[2:32], [[-1, -1]] * 30)
+        np.testing.assert_array_equal(points[32:], [[33, 46]] * 8)
+
+        # 长遮挡后只看清三帧时，仍需用户确认这个候选。
+        with self.assertRaises(probe_bench_alignment.PlateTrackingLost) as raised:
+            probe_bench_alignment.track_plate(
+                iter(frames[:35]), (24, 20, 17, 17), return_points=True, times=np.arange(35) / 10,
+            )
+        self.assertEqual(raised.exception.hint_frame_number, 33)
+
     def test_reports_the_third_peak_as_json(self):
         samples = np.tile([150] * 20 + [120, 104] + [102] * 22, 3)
         times = np.arange(len(samples)) / 60
