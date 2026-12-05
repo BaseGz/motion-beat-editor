@@ -31,7 +31,8 @@ body {
 [hidden] { display: none !important; }
 
 .workspace { max-width: 88rem; margin: auto; padding: calc(6 * var(--space)); }
-.masthead { display: flex; justify-content: space-between; align-items: end; gap: 1rem; margin-block-end: 1.25rem; }
+.masthead { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: .375rem 1rem; margin-block-end: 1.25rem; }
+.import-spec { grid-column: 1 / -1; justify-self: end; margin: 0; color: var(--muted); font-size: .8125rem; }
 .brand { margin: 0; color: var(--accent); font: .8125rem/1.5 var(--mono); letter-spacing: .08em; text-transform: uppercase; }
 h1 { margin: .125rem 0 0; font: 700 clamp(1.45rem, 2.6vw, 2.3rem)/1.35 var(--display-font); }
 
@@ -106,6 +107,7 @@ figcaption span { font-size: .8125rem; color: var(--muted); }
   .viewers, .edit-row { grid-template-columns: minmax(0, 1fr); }
   .anchor-controls, .export-controls { padding-inline-start: 0; border-inline-start: 0; border-top: 1px solid var(--rule); padding-top: .75rem; }
   .masthead { align-items: center; }
+  .import-spec { justify-self: start; }
   .brand { letter-spacing: 0; }
 }
 

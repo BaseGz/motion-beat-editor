@@ -15,8 +15,9 @@
         <h1>视频片段定位</h1>
       </div>
       <label class="file-button">导入 MP4
-        <input id="file" class="sr-only" type="file" accept=".mp4,video/mp4">
+        <input id="file" class="sr-only" type="file" accept=".mp4,video/mp4" aria-describedby="import-spec">
       </label>
+      <p class="import-spec" id="import-spec">自动定位实测建议 · 至少 <strong>30 fps</strong>，短边至少 <strong>720 px</strong></p>
     </header>
 
     <section class="controls" aria-label="推举定位">
