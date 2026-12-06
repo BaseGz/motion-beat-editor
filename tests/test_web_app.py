@@ -37,11 +37,17 @@ class WebEditorTest(unittest.TestCase):
         self.assertEqual(len(reply.content), 32)
 
     def test_auto_seed_returns_first_frame_box_without_manual_coordinates(self):
-        with patch("src.web_app.find_initial_plate", return_value=(70, 90, 20, 20)) as detect:
+        with patch("src.web_app.find_initial_plate", return_value=(0, (70, 90, 20, 20))) as detect:
             reply = self.client.post("/tracking/auto-seed", json={"video_id": self.info["video_id"]})
         self.assertEqual(reply.status_code, 200, reply.text)
         self.assertEqual(reply.json(), {"box": [70, 90, 20, 20], "start_frame": 0})
         self.assertEqual(detect.call_args.args[0].name, "preview.mp4")
+
+    def test_auto_seed_returns_the_actual_frame_after_an_obscured_opening(self):
+        with patch("src.web_app.find_initial_plate", return_value=(10, (70, 90, 20, 20))):
+            reply = self.client.post("/tracking/auto-seed", json={"video_id": self.info["video_id"]})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json(), {"box": [70, 90, 20, 20], "start_frame": 10})
 
     def test_auto_seed_reports_when_no_candidate_is_reliable(self):
         with patch("src.web_app.find_initial_plate", return_value=None):

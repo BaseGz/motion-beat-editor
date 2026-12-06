@@ -142,12 +142,13 @@ def create_app(storage=ROOT / "data" / "web_editor"):
     def auto_seed(request: AutoSeedRequest):
         folder, info = asset(request.video_id)
         try:
-            box = find_initial_plate(folder / "preview.mp4", info["width"], info["height"], info["frame_times"])
+            seed = find_initial_plate(folder / "preview.mp4", info["width"], info["height"], info["frame_times"])
         except (ValueError, subprocess.CalledProcessError) as error:
             raise HTTPException(422, "无法分析初始画面，请手动选择盘心。") from error
-        if box is None:
-            raise HTTPException(422, "未找到可稳定跟踪的盘心，请手动选择。")
-        return {"box": box, "start_frame": 0}
+        if seed is None:
+            raise HTTPException(422, "未找到可稳定跟踪的起点，请手动选择。")
+        frame, box = seed
+        return {"box": box, "start_frame": frame}
 
     @app.post("/events/query")
     def locate_event(request: EventQuery):
@@ -166,10 +167,12 @@ def create_app(storage=ROOT / "data" / "web_editor"):
         occlusions = []
         try:
             if request.tracking == "plate":
+                camera_maps = []
                 try:
                     path = plate_points(
                         folder / "preview.mp4", request.box, len(times),
                         start_frame=start_frame, recovery_times=times[start_frame:],
+                        camera_maps=camera_maps,
                     )
                 except PlateTrackingLost as error:
                     path = error.points
@@ -182,7 +185,8 @@ def create_app(storage=ROOT / "data" / "web_editor"):
                         "failure_time_seconds": seconds,
                         "recovery_hint_seconds": times[hint - 1] if hint else None,
                     }
-                peaks, gaps = find_visible_peaks(times[start_frame:start_frame + len(path)], path)
+                peaks, gaps = find_visible_peaks(times[start_frame:start_frame + len(path)], path,
+                                                 camera_maps=camera_maps)
                 occlusions = [
                     {"start_seconds": times[start_frame + start], "end_seconds": times[start_frame + end]}
                     for start, end in gaps

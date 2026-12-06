@@ -94,7 +94,10 @@ function updateControls() {
   element("review-recovery").hidden = recoveryHintTime === null;
   const start = element("tracking-start");
   start.hidden = !boxValues();
-  if (!start.hidden) start.textContent = `跟踪起点 ${timecode(asset.frame_times[trackStartFrame])}，推举从这里计数。`;
+  if (!start.hidden) {
+    const scope = trackStartFrame === 0 ? "推举从这里计数。" : "只计从这里开始的完整可见推举。";
+    start.textContent = `跟踪起点 ${timecode(asset.frame_times[trackStartFrame])}，${scope}`;
+  }
 }
 
 async function post(path, body) {
@@ -473,7 +476,7 @@ element("locate").addEventListener("click", async () => {
   updateControls();
   try {
     if (autoPick) {
-      notice("正在从原片开头自动选择盘心…");
+      notice("正在寻找可稳定跟踪的盘心…");
       try {
         const seed = await post("/tracking/auto-seed", { video_id: asset.video_id });
         box = seed.box;
@@ -499,10 +502,12 @@ element("locate").addEventListener("click", async () => {
     chooseFrame(result.frame_index, autoOrderUncertain);
     const recovery = result.occlusions?.length ? `已找回杠铃片，确认了 ${result.available_repetitions} 次可见推举。` : "";
     const interruption = failureTime === null ? "" : ` ${timecode(failureTime)} 处跟丢，可以重新选择。`;
+    const designation = trackStartFrame > 0 ? "可见推举" : "";
     const selection = autoOrderUncertain
       ? `已预览第 ${result.rep} 个可见候选 ${timecode(autoTime)}。${occlusionNotice}`
-      : `找到 ${result.available_repetitions} 次候选。已跳到第 ${result.rep} 次，自动选点 ${timecode(autoTime)}。`;
-    notice(`${autoPick ? "已自动选盘心。" : ""}${recovery}${selection}${interruption}`);
+      : `找到 ${result.available_repetitions} 次候选。已跳到第 ${result.rep} 次${designation}，自动选点 ${timecode(autoTime)}。`;
+    const seedNotice = autoPick ? `已自动选盘心，起点 ${timecode(asset.frame_times[trackStartFrame])}。` : "";
+    notice(`${seedNotice}${recovery}${selection}${interruption}`);
   } catch (error) {
     failureTime = error.failureTime ?? null;
     recoveryHintTime = error.recoveryHintTime ?? null;

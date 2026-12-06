@@ -9,6 +9,11 @@ from pathlib import Path
 
 import numpy as np
 
+if __package__:
+    from .camera_motion import CameraMotion, points_in_reference
+else:
+    from camera_motion import CameraMotion, points_in_reference
+
 
 PROBE_WIDTH = 56
 PLATE_SEARCH_RADIUS = 9
@@ -178,7 +183,7 @@ def track_plate(frames, box, *, return_points=False, times=None):
     return path if return_points else path[:, 1]
 
 
-def plate_points(video, box, frame_count, *, start_frame=0, recovery_times=None):
+def plate_points(video, box, frame_count, *, start_frame=0, recovery_times=None, camera_maps=None):
     geometry = subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
         "-of", "csv=p=0:s=x", str(video),
@@ -200,9 +205,17 @@ def plate_points(video, box, frame_count, *, start_frame=0, recovery_times=None)
     # 逐帧从 FFmpeg 读取，内存里只保留当前画面和匹配模板。
     with subprocess.Popen(command, stdout=subprocess.PIPE) as decoder:
         blocks = iter(lambda: decoder.stdout.read(scaled_width * scaled_height), b"")
-        frames = (np.frombuffer(block, dtype=np.uint8).reshape(scaled_height, scaled_width) for block in blocks)
+        camera = CameraMotion() if camera_maps is not None else None
+
+        def decoded_frames():
+            for block in blocks:
+                frame = np.frombuffer(block, dtype=np.uint8).reshape(scaled_height, scaled_width)
+                if camera is not None:
+                    camera_maps.append(camera.update(frame))
+                yield frame
+
         try:
-            tracked_points = track_plate(frames, scaled_box, return_points=True, times=recovery_times)
+            tracked_points = track_plate(decoded_frames(), scaled_box, return_points=True, times=recovery_times)
         except BaseException as error:
             if decoder.poll() is None:
                 decoder.kill()
@@ -222,7 +235,9 @@ def plate_points(video, box, frame_count, *, start_frame=0, recovery_times=None)
 
 
 def plate_rows(video, box, frame_count):
-    return smooth_rows(plate_points(video, box, frame_count)[:, 1])
+    camera_maps = []
+    points = plate_points(video, box, frame_count, camera_maps=camera_maps)
+    return smooth_rows(points_in_reference(points / 2, camera_maps)[:, 1] * 2)
 
 
 def sustained_intervals(times, mask, minimum_seconds):
@@ -255,9 +270,10 @@ def find_peaks(times, positions):
     return peaks
 
 
-def find_visible_peaks(times, path):
-    rows = path[:, 1]
-    segments = sustained_intervals(times, rows >= 0, 0)
+def find_visible_peaks(times, path, *, camera_maps=()):
+    # 计数用相对背景的高度，页面仍用原片坐标画出盘心和遮挡区间。
+    rows = points_in_reference(path / 2, camera_maps)[:, 1] * 2 if camera_maps else path[:, 1]
+    segments = sustained_intervals(times, path[:, 1] >= 0, 0)
     if segments == [(0, len(rows))]:
         return find_peaks(times, smooth_rows(rows)), []
     gaps = [(end, next_start) for (_, end), (next_start, _) in zip(segments, segments[1:])]
