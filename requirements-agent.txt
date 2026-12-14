@@ -1,0 +1,4 @@
+-r requirements-web.txt
+langchain==1.6.0
+langchain-core==1.9.4
+langgraph==1.3.3

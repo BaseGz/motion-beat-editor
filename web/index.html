@@ -17,30 +17,51 @@
       <label class="file-button">导入 MP4
         <input id="file" class="sr-only" type="file" accept=".mp4,video/mp4" aria-describedby="import-spec">
       </label>
-      <p class="import-spec" id="import-spec">自动定位实测建议 · 至少 <strong>30 fps</strong>，短边至少 <strong>720 px</strong></p>
+      <p class="import-spec" id="import-spec">固定侧面机位，光线均匀，至少一侧盘心在整组动作中清楚留在画面里。空杆可点选一个清楚的杆端。建议 <strong>30 fps</strong> 及以上，短边不小于 <strong>720 px</strong>。</p>
     </header>
 
-    <section class="controls" aria-label="推举定位">
+    <section class="assistant" aria-label="剪辑助手">
+      <form id="command-form">
+        <label for="command">剪辑指令</label>
+        <input id="command" type="text" placeholder="截最后一次，前 3 秒后 1 秒" maxlength="300" required autocomplete="off">
+        <button class="accent" id="send-command" disabled>执行指令</button>
+      </form>
+      <div id="follow-up" hidden>
+        <strong id="question" role="status"></strong>
+        <div id="answers"></div>
+      </div>
+      <div class="command-hint">模型可收到当前指令、最近两轮成功对话和剪辑摘要，视频留在本机。刷新可恢复上次指令预览，明确说「导出」才生成 MP4。</div>
+      <details id="command-log" hidden>
+        <summary id="log-title">工具调用记录</summary>
+        <div id="records"></div>
+      </details>
+    </section>
+
+    <section class="controls" aria-label="动作定位">
       <div class="file-info">
         <strong id="file-name">还没有导入视频</strong>
-        <span id="file-detail">选择一段固定机位的卧推录像。</span>
+        <span id="file-detail">导入杠铃卧推、深蹲或硬拉录像。</span>
       </div>
       <div class="locate-controls">
         <label>跟踪方式
           <select id="tracking">
+            <option value="auto">自动选择跟踪方式</option>
             <option value="plate">杠铃片 · 点选</option>
             <option value="plate-box">杠铃片 · 框选</option>
+            <option value="shaft">杆端 · 点选</option>
+            <option value="feature">局部特征 · 框选</option>
             <option value="bar">杆身 · 框选</option>
           </select>
         </label>
         <button id="set-box" type="button" disabled>点选盘心</button>
         <button id="set-start" type="button" disabled>从当前帧选起点</button>
-        <label>推举次数<input id="rep" type="number" min="1" step="1" value="3"></label>
+        <label>动作序号<input id="rep" type="number" min="1" step="1" value="3"></label>
         <button id="locate" type="button" class="accent" disabled>定位动作</button>
       </div>
+      <label><input id="model-assist" type="checkbox"> 用视觉模型辅助选点和接力（会发送候选画面）</label>
       <details id="box-details">
         <summary>跟踪框坐标</summary>
-        <p>点选盘心，或用小框圈住盘心附近的纹理。杆身模式需框住完整上下行程。坐标以跟踪起点所在画面的原片像素为单位。</p>
+        <p>有盘片时选盘心。空杆选清楚、有纹理的杆端。杆身框选需覆盖完整上下行程。坐标以跟踪起点所在画面的原片像素为单位。</p>
         <div class="box-inputs">
           <label>左边 X<input id="box-x" type="number" min="0" step="1"></label>
           <label>上边 Y<input id="box-y" type="number" min="0" step="1"></label>

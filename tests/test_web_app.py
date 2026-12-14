@@ -55,6 +55,44 @@ class WebEditorTest(unittest.TestCase):
         self.assertEqual(reply.status_code, 422, reply.text)
         self.assertIn("手动", reply.json()["detail"])
 
+    def test_auto_seed_opt_in_returns_the_selected_tracking_mode(self):
+        with patch("src.web_app.find_initial_plate", return_value=(10, (70, 90, 20, 20), "shaft")) as detect:
+            reply = self.client.post("/tracking/auto-seed", json={"video_id": self.info["video_id"], "automatic": True})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json(), {"box": [70, 90, 20, 20], "start_frame": 10, "tracking": "shaft"})
+        self.assertTrue(detect.call_args.kwargs["automatic"])
+
+    def test_model_assistance_runs_when_opted_in_even_with_local_seed(self):
+        candidate = {"box": [70, 90, 20, 20], "start_frame": 0, "tracking": "feature"}
+        payload = {"video_id": self.info["video_id"], "automatic": True}
+        with (
+            patch("src.web_app.find_initial_plate", return_value=None) as local,
+            patch("src.web_app.configured_selector", return_value=object()) as configure,
+            patch("src.web_app.assisted_seed", return_value=candidate),
+        ):
+            self.assertEqual(self.client.post("/tracking/auto-seed", json=payload).status_code, 422)
+            configure.assert_not_called()
+            payload["model_assist"] = True
+            reply = self.client.post("/tracking/auto-seed", json=payload)
+            self.assertEqual(reply.status_code, 200, reply.text)
+            self.assertEqual(reply.json(), {**candidate, "model_assisted": True})
+            configure.reset_mock()
+            local.return_value = (0, (70, 90, 20, 20), "plate")
+            self.assertEqual(self.client.post("/tracking/auto-seed", json=payload).json()["tracking"], "feature")
+            configure.assert_called_once()
+
+    def test_model_timeout_reports_manual_or_local_fallback(self):
+        with (
+            patch("src.web_app.find_initial_plate", return_value=(10, (70, 90, 20, 20), "plate")),
+            patch("src.web_app.configured_selector", return_value=object()),
+            patch("src.web_app.assisted_seed", side_effect=TimeoutError),
+        ):
+            reply = self.client.post("/tracking/auto-seed", json={
+                "video_id": self.info["video_id"], "automatic": True, "model_assist": True,
+            })
+        self.assertEqual(reply.status_code, 422, reply.text)
+        self.assertIn("手动", reply.json()["detail"])
+
     def test_export_respects_a_manually_selected_time_and_clamps_the_end(self):
         reply = self.client.post("/clips", json={
             "video_id": self.info["video_id"], "selected_time_seconds": 1.8,
@@ -108,6 +146,40 @@ class WebEditorTest(unittest.TestCase):
                 else:
                     self.assertAlmostEqual(reply.json()["detail"]["failure_time_seconds"], 1.45)
 
+    def test_analysis_reports_all_visible_peaks_in_one_tracking_call(self):
+        rows = np.array([100] * 4 + [52] * 10 + [100] * 4 + [-1] * 4 + [100] * 4 + [52] * 10 + [100] * 4)
+        with (
+            patch("src.web_app.find_initial_plate", return_value=(0, (70, 90, 20, 20), "shaft")),
+            patch("src.web_app.plate_points", return_value=np.column_stack((rows, rows))) as track,
+            patch("src.web_app.configured_selector") as cloud,
+        ):
+            reply = self.client.post("/events/analyze", json={"video_id": self.info["video_id"]})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        track.assert_called_once()
+        cloud.assert_not_called()
+        result = reply.json()
+        self.assertEqual(result["tracking_status"], "recovered")
+        self.assertEqual(result["occlusions"], [{"start_seconds": .9, "end_seconds": 1.1}])
+        self.assertEqual(result["candidates"], [
+            {"visible_rep": 1, "frame_index": 4, "peak_seconds": .2, "requires_confirmation": False},
+            {"visible_rep": 2, "frame_index": 26, "peak_seconds": 1.3, "requires_confirmation": True},
+        ])
+
+    def test_analysis_keeps_partial_results_and_marks_late_start(self):
+        rows = np.array([100] * 4 + [52] * 10 + [100] * 4)
+        with (
+            patch("src.web_app.find_initial_plate", return_value=(5, (70, 90, 20, 20), "shaft")),
+            patch("src.web_app.plate_points", side_effect=PlateTrackingLost(24, np.column_stack((rows, rows)))),
+        ):
+            reply = self.client.post("/events/analyze", json={"video_id": self.info["video_id"]})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        result = reply.json()
+        self.assertEqual(result["tracking_status"], "interrupted")
+        self.assertEqual(result["track_start_frame"], 5)
+        self.assertEqual(result["interrupted_at_seconds"], 1.15)
+        self.assertEqual(result["candidates"][0]["frame_index"], 9)
+        self.assertTrue(result["candidates"][0]["requires_confirmation"])
+
     def test_recovered_path_keeps_occlusion_uncertain_and_maps_visible_reps(self):
         rows = np.array([100] * 4 + [52] * 10 + [100] * 4 + [-1] * 4 + [100] * 4 + [52] * 10 + [100] * 4)
         path = np.column_stack((np.where(rows >= 0, 80, -1), rows))
@@ -121,3 +193,22 @@ class WebEditorTest(unittest.TestCase):
         self.assertEqual(result["track_points"][18:22], [None] * 4)
         self.assertEqual(result["occlusions"], [{"start_seconds": 0.9, "end_seconds": 1.1}])
         self.assertTrue(result["requires_confirmation"])
+
+    def test_model_relay_uses_new_point_and_counts_on_calibrated_height(self):
+        rows = np.array([100] * 4 + [52] * 10 + [100] * 8 + [52] * 10 + [100] * 8)
+        path = np.column_stack((np.where(np.arange(40) < 22, 80, 130), rows))
+        path[22:, 1] += 40
+        with (
+            patch("src.web_app.plate_points", side_effect=PlateTrackingLost(23, path[:22])),
+            patch("src.web_app.configured_selector", return_value=object()),
+            patch("src.web_app.try_bar_relay", return_value=(path, rows, 22)) as relay,
+        ):
+            result = self.client.post("/events/query", json={
+                "video_id": self.info["video_id"], "rep": 2, "tracking": "plate",
+                "box": [70, 90, 20, 20], "allow_model_relay": True,
+            })
+        self.assertEqual(result.status_code, 200, result.text)
+        relay.assert_called_once()
+        self.assertEqual(result.json()["frame_index"], 22)
+        self.assertEqual(result.json()["handoff_time_seconds"], 1.1)
+        self.assertIsNone(result.json()["interrupted_at_seconds"])

@@ -4,6 +4,7 @@
 data/
 sources/
 problem.txt
+/docs/technical/interview-questions.md
 .env
 .env.*
 *.mp4

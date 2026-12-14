@@ -21,6 +21,24 @@
 
 * { box-sizing: border-box; }
 
+.assistant { padding: 1rem 0; border-bottom: 1px solid var(--rule); }
+#follow-up { margin-top: .75rem; padding: .8rem 1rem; background: var(--surface); border-left: 3px solid var(--accent); }
+#answers { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .5rem; }
+#answers button { font-size: .875rem; padding: .35rem .7rem; min-height: 2rem; }
+#command-form { display: flex; gap: .75rem; align-items: center; }
+#command-form label { font-weight: 700; }
+#command { flex: 1; min-width: 0; color: var(--text); background: var(--screen); border: 1px solid var(--edge); border-radius: var(--radius); padding: .65rem .85rem; }
+.command-hint, #records { font-size: .875rem; color: var(--muted); margin-top: .5rem; }
+#command-log { color: var(--accent); margin-top: .5rem; }
+#records { max-height: 22rem; overflow: auto; overflow-wrap: anywhere; }
+#records article { background: var(--surface); padding: .75rem; margin-bottom: .5rem; }
+#records summary { margin-top: .4rem; color: var(--text); }
+#records pre { white-space: pre-wrap; background: var(--screen); padding: .75rem; }
+@media (max-width: 600px) {
+  #command-form { flex-wrap: wrap; gap: .5rem; }
+  #command-form label { width: 100%; }
+}
+
 body {
   margin: 0;
   background: var(--background);

@@ -5,12 +5,13 @@ import numpy as np
 
 
 class CameraMotion:
-    def __init__(self):
+    def __init__(self, reference_frames=18):
         self.frame = None
         self.features = None
         self.reference_map = np.eye(3)
         self.last_map = np.eye(3)
         self.age = 0
+        self.reference_frames = reference_frames
 
     def set_reference(self, frame):
         self.frame = frame
@@ -62,7 +63,7 @@ class CameraMotion:
         # 矩阵把参考帧坐标映射到当前帧。遮挡时保留上一次有足够背景支持的估计。
         transform[:, 2] /= scale
         self.last_map = np.vstack((transform, [0, 0, 1])) @ self.reference_map
-        if self.age >= 18:
+        if self.age >= self.reference_frames:
             self.set_reference(frame)
         return self.last_map
 
